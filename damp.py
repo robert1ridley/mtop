@@ -5,8 +5,9 @@ import torch.optim as optim
 from torch.utils.data import DataLoader
 import torch.nn as nn
 from tqdm import tqdm
+import pandas as pd
 from models.pointer_generator import PointerGeneratorParser
-from utils.evals import evaluate
+from utils.evals import evaluate, evaluate_with_outputs
 
 
 device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
@@ -15,7 +16,24 @@ model_name = "bert-base-multilingual-cased"  # or "xlm-roberta-base"
 tok = AutoTokenizer.from_pretrained(model_name)
 
 encoder = AutoModel.from_pretrained(model_name)
+
+PAD_ID = tok.pad_token_id
+BOS_ID = tok.convert_tokens_to_ids("<BOS>")
+EOS_ID = tok.convert_tokens_to_ids("<EOS>")
+
+special_tokens = {"additional_special_tokens": ["<BOS>", "<EOS>", "[IN:", "[SL:", "]"]}
+tok.add_special_tokens(special_tokens)
 encoder.resize_token_embeddings(len(tok))  # expand embeddings for new tokens
+model = PointerGeneratorParser(
+    encoder=encoder,
+    vocab_size=len(tok),
+    d_model=encoder.config.hidden_size,
+    nhead=encoder.config.num_attention_heads,
+    num_layers=4,  # start smaller for a sanity check
+    dim_feedforward=4 * encoder.config.hidden_size,
+    pad_id=PAD_ID,
+).to(device)
+
 
 def linearize_parse(dcp_form: str) -> str:
     """
@@ -25,31 +43,52 @@ def linearize_parse(dcp_form: str) -> str:
     return dcp_form  # keep as-is, tokenizer will split (since you added special tokens)
 
 
-def preprocess_example(ex, tok, bos_id, eos_id):
-    # Encode source utterance
-    enc = tok(ex["utterance"], truncation=True, padding=False)
-    
-    # Encode target parse (with BOS/EOS)
-    tgt_text = f"<BOS> {linearize_parse(ex['dcp_form'])} <EOS>"
-    dec = tok(tgt_text, truncation=True, padding=False)
+def preprocess_example(example, tok, max_src_len=64, max_tgt_len=128, pad_id=0):
+    # encode source utterance (keep CLS/SEP from tokenizer if desired)
+    src_enc = tok(
+        example["utterance"],
+        truncation=True,
+        padding="max_length",
+        max_length=max_src_len,
+        return_tensors="pt"
+    )
+
+    # encode target parse (without CLS/SEP)
+    tgt_tokens = ["<BOS>"] + tok.tokenize(example["dcp_form"]) + ["<EOS>"]
+    tgt_ids = tok.convert_tokens_to_ids(tgt_tokens)
+
+    # pad target
+    if len(tgt_ids) < max_tgt_len:
+        tgt_ids = tgt_ids + [pad_id] * (max_tgt_len - len(tgt_ids))
+    else:
+        tgt_ids = tgt_ids[:max_tgt_len]
+
+    labels = tgt_ids[1:] + [pad_id]  # shift for teacher forcing
 
     return {
-        "input_ids": enc["input_ids"],
-        "attention_mask": enc["attention_mask"],
-        "tgt_input_ids": dec["input_ids"][:-1],  # teacher forcing input
-        "labels": dec["input_ids"][1:],          # next-token targets
+        "input_ids": src_enc["input_ids"].squeeze(),
+        "attention_mask": src_enc["attention_mask"].squeeze(),
+        "tgt_input_ids": torch.tensor(tgt_ids, dtype=torch.long),
+        "labels": torch.tensor(labels, dtype=torch.long),
     }
 
 
 def prepare_mtop_datasets(tok, bos_id, eos_id):
     ds = load_dataset("WillHeld/mtop")
+    # df = ds["eval_en"].to_pandas()
+    # pd.set_option('display.max_colwidth', None)
+    # print(df[['utterance', 'dcp_form']].head())
+    # print(df[['utterance', 'dcp_form']].sample(5))
+    # exit()
+
 
     processed = {}
 
     # English splits (train/val/test)
     for split in ["train_en", "eval_en", "test_en"]:
         processed[split] = ds[split].map(
-            lambda ex: preprocess_example(ex, tok, bos_id, eos_id),
+            # lambda ex: preprocess_example(ex, tok, bos_id, eos_id),
+            lambda ex: preprocess_example(ex, tok),
             remove_columns=ds[split].column_names,
         )
 
@@ -93,10 +132,6 @@ def collate_fn(batch, pad_id):
         "src_token_ids_for_scatter": input_ids,  # used for copy mechanism
     }
 
-PAD_ID = tok.pad_token_id
-BOS_ID = tok.convert_tokens_to_ids("<BOS>")
-EOS_ID = tok.convert_tokens_to_ids("<EOS>")
-
 eng_data, unlabeled_data = prepare_mtop_datasets(tok, BOS_ID, EOS_ID)
 
 train_loader = DataLoader(
@@ -107,6 +142,7 @@ val_loader = DataLoader(
     eng_data["eval_en"], batch_size=8, shuffle=False,
     collate_fn=lambda x: collate_fn(x, PAD_ID)
 )
+
 
 def show_labeled_sample(dataset, idx, tok):
     ex = dataset[idx]
@@ -170,90 +206,67 @@ def train_model(model, train_loader, val_loader, tok, num_epochs=5, lr=5e-5):
 
     for epoch in range(1, num_epochs+1):
         train_loss = train_one_epoch(model, train_loader, optimizer, epoch)
-        metrics = evaluate(model, val_loader, tok, device=device)
+        # metrics = evaluate(model, val_loader, tok, device=device)
 
-        print(f"Epoch {epoch}:")
-        print(f"  Train loss: {train_loss:.4f}")
-        print(f"  Validation EM: {metrics['exact_match']:.4f}, Intent Acc: {metrics['intent_acc']:.4f}")
+        metrics, input_ids, preds, golds = evaluate_with_outputs(model, val_loader, tok, device=device, max_len=64, return_outputs=True)
 
+        # ---- Print Summary ----
+        print(f"\nEpoch {epoch:02d} | "
+              f"Loss: {train_loss:.4f} | "
+              f"EM: {metrics['exact_match']:.4f} | "
+              f"Intent Acc: {metrics['intent_acc']:.4f}")
 
-model = PointerGeneratorParser(
-    encoder=encoder,
-    vocab_size=len(tok),
-    d_model=encoder.config.hidden_size,
-    nhead=encoder.config.num_attention_heads,
-    num_layers=4,  # start smaller for a sanity check
-    dim_feedforward=4 * encoder.config.hidden_size,
-    pad_id=PAD_ID,
-).to(device)
-
-train_model(model, train_loader, val_loader, tok, num_epochs=1, lr=5e-5)
-
-
-exit()
-
-batch = next(iter(train_loader))
-print(batch["input_ids"].shape, batch["labels"].shape)
+        # ---- Show some predictions ----
+        for i in range(min(3, len(preds))):
+            print(f"\nExample {i}:")
+            print("Source:", tok.decode(input_ids[i]))
+            print("Gold:  ", golds[i])
+            print("Pred:  ", preds[i])
+        print("-" * 60)
 
 
-device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-model = PointerGeneratorParser(
-    encoder=encoder,
-    vocab_size=len(tok),
-    d_model=encoder.config.hidden_size,
-    nhead=encoder.config.num_attention_heads,
-    num_layers=4,  # start smaller for a sanity check
-    dim_feedforward=4 * encoder.config.hidden_size,
-    pad_id=PAD_ID,
-).to(device)
+def debug_train_model(model, train_dataset, tok, pad_id, num_epochs=5, batch_size=4):
+    """
+    Debugging training loop on a tiny subset (20 examples).
+    After each epoch, prints predictions vs gold.
+    """
+    # Take a small slice of training data
+    tiny_data = list(train_dataset)[:2000]
+    tiny_loader = DataLoader(
+        tiny_data,
+        batch_size=batch_size,
+        shuffle=True,
+        collate_fn=lambda x: collate_fn(x, pad_id),
+    )
 
-optim = torch.optim.AdamW(model.parameters(), lr=3e-5)
+    optimizer = optim.AdamW(model.parameters(), lr=5e-5)
+    model.to(device)
 
-model.train()
-for step, batch in enumerate(train_loader):
-    for k in batch:
-        batch[k] = batch[k].to(device)
+    for epoch in range(1, num_epochs+1):
+        # ---- Train ----
+        train_loss = train_one_epoch(model, tiny_loader, optimizer, epoch=epoch)
 
-    out = model(**batch)
-    loss = out["loss"]
-    loss.backward()
-    nn.utils.clip_grad_norm_(model.parameters(), 1.0)
-    optim.step()
-    optim.zero_grad()
+        # ---- Evaluate on same tiny set ----
+        metrics, input_ids, preds, golds = evaluate_with_outputs(model, tiny_loader, tok, device=device, max_len=64, return_outputs=True)
 
-    if step % 50 == 0:
-        print(f"step {step} | loss {loss.item():.4f}")
-    if step == 300:  # quick smoke test
-        break
+        # ---- Print Summary ----
+        print(f"\nEpoch {epoch:02d} | "
+              f"Loss: {train_loss:.4f} | "
+              f"EM: {metrics['exact_match']:.4f} | "
+              f"Intent Acc: {metrics['intent_acc']:.4f}")
 
-
-@torch.no_grad()
-def greedy_decode(model, tok, input_text, max_len=128):
-    model.eval()
-    enc = tok(input_text, return_tensors="pt").to(next(model.parameters()).device)
-    enc_out = model.encoder(**enc).last_hidden_state
-    S = enc_out.size(1)
-    attn_mask = enc["attention_mask"]
-
-    # start with BOS
-    ys = torch.tensor([[BOS_ID]], device=enc_out.device)
-    for t in range(max_len):
-        tgt_attn = torch.ones_like(ys, device=ys.device)
-        out = model(
-            input_ids=enc["input_ids"],
-            attention_mask=attn_mask,
-            tgt_input_ids=ys,
-            tgt_attention_mask=tgt_attn,
-            src_token_ids_for_scatter=enc["input_ids"],
-            labels=None,
-        )
-        logits = out["logits"][:, -1, :]        # [B, V] last step
-        next_id = torch.argmax(logits, dim=-1)  # greedy
-        ys = torch.cat([ys, next_id.unsqueeze(1)], dim=1)
-        if next_id.item() == EOS_ID:
-            break
-    return tok.decode(ys.squeeze(0).tolist(), skip_special_tokens=True)
-
-print(greedy_decode(model, tok, "book me a table for four in madrid tomorrow"))
+        # ---- Show some predictions ----
+        for i in range(min(3, len(preds))):
+            print(f"\nExample {i}:")
+            print("Source:", tok.decode(input_ids[i]))
+            print("Gold:  ", golds[i])
+            print("Pred:  ", preds[i])
+        print("-" * 60)
 
 
+if __name__ == "__main__":
+    print("BOS:", tok.convert_tokens_to_ids("<BOS>"))
+    print("EOS:", tok.convert_tokens_to_ids("<EOS>"))
+    print("UNK:", tok.unk_token_id)
+    # debug_train_model(model, eng_data["train_en"], tok, PAD_ID, num_epochs=20, batch_size=4)
+    train_model(model, train_loader, val_loader, tok, num_epochs=20, lr=5e-5)
